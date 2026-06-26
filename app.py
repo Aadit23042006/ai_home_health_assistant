@@ -4,92 +4,69 @@ from datetime import datetime
 import streamlit as st
 import google.generativeai as genai
 from dotenv import load_dotenv
+import pdfplumber
 
 # ---------- 1. Configuration ----------
 load_dotenv()
-API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL_NAME = os.getenv("MODEL_NAME", "gemini-1.5-flash")
+genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+model = genai.GenerativeModel("gemini-2.5-flash")
 
-if not API_KEY:
-    st.error("GEMINI_API_KEY not found in .env file")
-    st.stop()
-
-genai.configure(api_key=API_KEY)
-model = genai.GenerativeModel(MODEL_NAME)
-
-# ---------- 2. Data Persistence ----------
-STATE_FILE = "health_state.json"
-
+# ---------- 2. Persistence & PDF Logic ----------
 def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {"notes": []}
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except json.JSONDecodeError:
-        return {"notes": []}
-
-def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
+    if not os.path.exists("health_state.json"): return {"notes": []}
+    with open("health_state.json", "r") as f: return json.load(f)
 
 def add_health_note(text):
     state = load_state()
     state["notes"].append({"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"), "note": text})
-    save_state(state)
+    with open("health_state.json", "w") as f: json.dump(state, f)
 
-def get_recent_notes(limit=5):
-    state = load_state()
-    return state["notes"][-limit:]
+def extract_pdf_text(file):
+    text = ""
+    with pdfplumber.open(file) as pdf:
+        for page in pdf.pages:
+            text += page.extract_text() + "\n"
+    return text
 
-# ---------- 3. System Prompt ----------
+# ---------- 3. System Instructions ----------
 SYSTEM_PROMPT = """
-You are a gentle, friendly HOME HEALTH COMPANION assistant.
-- You are NOT a doctor and do NOT give medical diagnosis.
-- You only give general wellness tips (sleep, hydration, exercise, stress, diet).
-- For any serious symptom, pain, or emergency, you ALWAYS say:
-  "I am not a doctor. Please contact a doctor or emergency services immediately."
+You are a friendly, non-medical HOME HEALTH COMPANION.
+- You are NOT a doctor; NEVER provide medical diagnoses.
+- For any health report uploaded, summarize it in simple, non-medical language.
+- If results are normal/clear, note that. 
+- If measurements or abnormalities exist, advise the user to consult their specialist.
+- For emergencies, always tell them to contact emergency services immediately.
 """
 
-def chat_with_gemini(user_message, recent_notes=""):
-    full_prompt = SYSTEM_PROMPT
-    full_prompt += f"\n\nRECENT NOTES:\n{recent_notes}\n\nUSER MESSAGE:\n{user_message}"
-    
-    response = model.generate_content(full_prompt)
-    return response.text
-
 # ---------- 4. Streamlit UI ----------
-st.set_page_config(page_title="AI Home Health Assistant", page_icon="🏠")
-st.title("🏠 AI Home Health Assistant")
+st.set_page_config(page_title="AI Health Assistant", page_icon="🏠")
+st.title("🏠 AI Health Assistant")
 
-# Sidebar
-st.sidebar.title("Tools")
-note_text = st.sidebar.text_area("How do you feel today?")
-if st.sidebar.button("Save note"):
-    if note_text.strip():
+# Sidebar: File Uploader & Notes
+with st.sidebar:
+    uploaded_file = st.file_uploader("Upload Health Report (PDF)", type=["pdf"])
+    note_text = st.text_area("Log how you feel today:")
+    if st.button("Save Note"):
         add_health_note(note_text)
-        st.sidebar.success("Note saved.")
+        st.success("Note saved!")
 
 # Chat Logic
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
+if "chat_history" not in st.session_state: st.session_state.chat_history = []
 
-for message in st.session_state.chat_history:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+for msg in st.session_state.chat_history:
+    with st.chat_message(msg["role"]): st.markdown(msg["content"])
 
-if user_msg := st.chat_input("Type your message..."):
-    st.session_state.chat_history.append({"role": "user", "content": user_msg})
-    with st.chat_message("user"):
-        st.markdown(user_msg)
+if user_input := st.chat_input("Ask about your health or report..."):
+    st.session_state.chat_history.append({"role": "user", "content": user_input})
+    with st.chat_message("user"): st.markdown(user_input)
 
+    # Prepare Context
+    report_data = extract_pdf_text(uploaded_file) if uploaded_file else "No report provided."
+    notes = [n['note'] for n in load_state()["notes"][-5:]]
+    
+    full_prompt = f"{SYSTEM_PROMPT}\n\nReport:\n{report_data}\n\nRecent Notes:\n{notes}\n\nQuestion: {user_input}"
+    
     with st.chat_message("assistant"):
-        notes = get_recent_notes()
-        notes_str = "\n".join([f"- {n['note']}" for n in notes])
-        
-        try:
-            reply = chat_with_gemini(user_msg, notes_str)
-            st.markdown(reply)
-            st.session_state.chat_history.append({"role": "assistant", "content": reply})
-        except Exception as e:
-            st.error(f"Error: {e}")
+        response = model.generate_content(full_prompt).text
+        st.markdown(response)
+        st.session_state.chat_history.append({"role": "assistant", "content": response})
